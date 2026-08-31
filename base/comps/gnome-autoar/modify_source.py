@@ -13,16 +13,16 @@ This component uses ``modify_source.py`` + ``origin=download`` rather than an
 azldev archive overlay because the upstream tarball ships an absolute-target
 symlink fixture (``tests/files/extract/test-symlink-parent/reference/arextract
 -> /tmp``) that azldev's overlay extractor refuses to extract. ``tar`` handles
-it, so the repack is done out-of-band and the result is served from the staging
-lookaside.
+it, so the repack is done out-of-band and the result is served via
+``origin=download``.
 
 The repack pins the umask and fixes the ``tar`` member order, mtime and owner so
 the output is stable for a given ``tar``/``xz`` toolchain (``xz`` output is not
-guaranteed identical across liblzma versions). The artifact published to the
-lookaside -- pinned by SHA-512 in ``specs/g/gnome-autoar/sources`` -- is the
-source of truth the build downloads; this script only regenerates an equivalent
-tarball. Regenerating on a different toolchain may yield a new hash, which then
-has to be re-uploaded and re-pinned.
+guaranteed identical across liblzma versions). The published artifact -- pinned
+by SHA-512 in ``specs/g/gnome-autoar/sources`` -- is the source of truth the
+build downloads; this script only regenerates an equivalent tarball.
+Regenerating on a different toolchain may yield a new hash, which then has to be
+re-published and re-pinned.
 
 Output lands under ``<repo-root>/base/build/work/scratch/<package>/``.
 """
@@ -73,11 +73,8 @@ TEST_FILE = "tests/test-extract-unit.c"
 REPACK_UMASK = 0o022
 
 
-def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, check=True, **kwargs)
-
-
 def sha512_of(path: Path) -> str:
+    """Return the hex SHA-512 digest of the file at ``path``."""
     digest = hashlib.sha512()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
@@ -118,11 +115,13 @@ def edit_test_file(path: Path) -> None:
 
 
 def main() -> None:
+    """Download, verify, de-fixture, and deterministically repack the tarball."""
     os.umask(REPACK_UMASK)
 
     repo_root = Path(
-        run(
+        subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
+            check=True,
             capture_output=True,
             text=True,
         ).stdout.strip()
@@ -134,13 +133,19 @@ def main() -> None:
     original = Path(ORIGINAL_NAME)
     print(f"[1/6] Downloading {ORIGINAL_NAME}")
     if not original.exists():
-        # No atomic-rename dance: the SHA-512 check below rejects any partial or
-        # corrupt download, so a re-run simply re-fetches it.
-        run(["curl", "-fsSL", "--retry", "3", "-o", ORIGINAL_NAME, UPSTREAM_URL])
+        try:
+            subprocess.run(
+                ["curl", "-fsSL", "--retry", "3", "-o", ORIGINAL_NAME, UPSTREAM_URL],
+                check=True,
+            )
+        except subprocess.CalledProcessError:
+            original.unlink(missing_ok=True)  # don't leave a partial that blocks re-runs
+            raise
 
     print("[2/6] Verifying upstream SHA512")
     computed = sha512_of(original)
     if computed != UPSTREAM_SHA512:
+        original.unlink(missing_ok=True)  # drop the bad file so a re-run re-downloads
         sys.exit(
             "ERROR: upstream SHA512 mismatch\n"
             f"  expected: {UPSTREAM_SHA512}\n"
@@ -152,7 +157,7 @@ def main() -> None:
     if extract_dir.exists():
         shutil.rmtree(extract_dir)
     extract_dir.mkdir()
-    run(["tar", "-xf", ORIGINAL_NAME, "-C", str(extract_dir)])
+    subprocess.run(["tar", "-xf", ORIGINAL_NAME, "-C", str(extract_dir)], check=True)
 
     print(f"[4/6] Removing {len(FIXTURE_DIRS_TO_REMOVE)} encrypted fixture dirs")
     for rel in FIXTURE_DIRS_TO_REMOVE:
@@ -191,6 +196,8 @@ def main() -> None:
             cwd=extract_dir,
             stdout=subprocess.PIPE,
         )
+        if tar.stdout is None:
+            sys.exit("ERROR: failed to open tar output pipe")
         xz = subprocess.Popen(
             ["xz", "-T1", "-9e"], stdin=tar.stdout, stdout=out
         )
@@ -204,22 +211,12 @@ def main() -> None:
         f"{modified_sha512}  {ORIGINAL_NAME}.modified\n", encoding="utf-8"
     )
 
-    blob_name = (
-        f"pkgs_modified/{PACKAGE_NAME}/{ORIGINAL_NAME}"
-        f"/sha512/{modified_sha512}/{ORIGINAL_NAME}"
-    )
     print(
-        f"\nmodified tarball: {workdir / modified.name}\n"
-        f"SHA512:           {modified_sha512}\n\n"
-        "Upload to the staging lookaside (requires write access to the\n"
-        "azltempstaginglookaside storage account; if you don't have it, hand the\n"
-        "file to someone who does or use the lookaside-upload pipeline):\n"
-        "  az storage blob upload \\\n"
-        "      --auth-mode login \\\n"
-        "      --account-name azltempstaginglookaside \\\n"
-        "      --container-name repo \\\n"
-        f'      --name "{blob_name}" \\\n'
-        f'      --file "{workdir / modified.name}"'
+        f"\nRegenerated tarball: {workdir / modified.name}\n"
+        f"SHA512:              {modified_sha512}\n\n"
+        "Publish this artifact to the project source mirror and pin the SHA-512\n"
+        "above in specs/g/gnome-autoar/sources. See the maintainer documentation\n"
+        "for the publishing steps."
     )
 
 
